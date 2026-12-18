@@ -169,6 +169,13 @@
       "when": 1790780233178,
       "tag": "0023_brainy_captain_universe",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797611828926,
+      "tag": "0024_warm_inertia",
+      "breakpoints": true
     }
   ]
 }

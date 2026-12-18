@@ -2,6 +2,8 @@ import { sql } from 'drizzle-orm'
 import {
   boolean,
   check,
+  customType,
+  date,
   index,
   integer,
   jsonb,
@@ -567,3 +569,261 @@ export const ipNicknames = pgTable('ip_nicknames', {
 
 export type IpNickname = typeof ipNicknames.$inferSelect
 export type NewIpNickname = typeof ipNicknames.$inferInsert
+
+// ---------------------------------------------------------------------------
+// P1 — Expenses, mileage & cons (design: 2026-12-18-con-profit-commissions-
+// expenses). DURABLE operator input: never wiped by the commission sync. Money is
+// integer cents (bank amounts are SIGNED: outflow < 0). Dates are calendar
+// `date`s (mode 'string' → 'YYYY-MM-DD'), America/Chicago by convention.
+// ---------------------------------------------------------------------------
+
+/** Postgres `bytea` ↔ Node Buffer (receipts). Drizzle 0.36 has no built-in. */
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea'
+  }
+})
+
+export const cons = pgTable(
+  'cons',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    name: text('name').notNull(),
+    startDate: date('start_date', { mode: 'string' }).notNull(),
+    endDate: date('end_date', { mode: 'string' }).notNull(),
+    city: text('city'),
+    // Replaces the computed con cost entirely when set (spec §4.1).
+    costOverrideCents: integer('cost_override_cents'),
+    // Until ticked, cost = max(default, actual); after, cost = actual (R2).
+    costsFinal: boolean('costs_final').notNull().default(false),
+    notes: text('notes'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => ({
+    datesValid: check('cons_dates_valid', sql`${table.endDate} >= ${table.startDate}`),
+    overrideValid: check(
+      'cons_cost_override_valid',
+      sql`${table.costOverrideCents} IS NULL OR ${table.costOverrideCents} >= 0`
+    ),
+    startIdx: index('cons_start_idx').on(table.startDate)
+  })
+)
+
+export type Con = typeof cons.$inferSelect
+export type NewCon = typeof cons.$inferInsert
+
+/** Saved CSV column mapping for an account (spec §3.1/§3.2). */
+export interface CsvMapping {
+  date: string
+  description: string
+  /** One signed amount column … */
+  amount?: string
+  /** … or separate debit (money out) and credit (money in) columns. */
+  debit?: string
+  credit?: string
+  dateFormat: 'auto' | 'mdy' | 'dmy' | 'ymd'
+  /** Some card exports list charges as POSITIVE; flip the sign on import. */
+  invertAmount: boolean
+}
+
+export const expenseAccounts = pgTable(
+  'expense_accounts',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    name: text('name').notNull(),
+    kind: text('kind', { enum: ['bank', 'card', 'cash'] }).notNull(),
+    last4: text('last4'),
+    csvMapping: jsonb('csv_mapping').$type<CsvMapping>(),
+    active: boolean('active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => ({
+    kindValid: check('expense_accounts_kind_valid', sql`${table.kind} IN ('bank', 'card', 'cash')`)
+  })
+)
+
+export type ExpenseAccount = typeof expenseAccounts.$inferSelect
+
+export const statementImports = pgTable(
+  'statement_imports',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => expenseAccounts.id, { onDelete: 'cascade' }),
+    filename: text('filename').notNull(),
+    format: text('format', { enum: ['csv', 'ofx'] }).notNull(),
+    rowCount: integer('row_count').notNull().default(0),
+    importedCount: integer('imported_count').notNull().default(0),
+    uploadedBy: text('uploaded_by'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => ({
+    formatValid: check('statement_imports_format_valid', sql`${table.format} IN ('csv', 'ofx')`)
+  })
+)
+
+export type StatementImport = typeof statementImports.$inferSelect
+
+export const bankTransactions = pgTable(
+  'bank_transactions',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => expenseAccounts.id, { onDelete: 'cascade' }),
+    importId: uuid('import_id').references(() => statementImports.id, { onDelete: 'set null' }),
+    postedOn: date('posted_on', { mode: 'string' }).notNull(),
+    description: text('description').notNull(),
+    amountCents: integer('amount_cents').notNull(), // signed: outflow < 0
+    externalId: text('external_id'), // OFX FITID; null for CSV
+    fingerprint: text('fingerprint').notNull(),
+    status: text('status', { enum: ['unreviewed', 'expense', 'ignored'] })
+      .notNull()
+      .default('unreviewed'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => ({
+    statusValid: check(
+      'bank_transactions_status_valid',
+      sql`${table.status} IN ('unreviewed', 'expense', 'ignored')`
+    ),
+    uniquePrint: unique('bank_transactions_account_fingerprint_unique').on(
+      table.accountId,
+      table.fingerprint
+    ),
+    statusIdx: index('bank_transactions_status_idx').on(table.status)
+  })
+)
+
+export type BankTransaction = typeof bankTransactions.$inferSelect
+
+export const expenseCategories = pgTable('expense_categories', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  name: text('name').notNull().unique(),
+  countsConCost: boolean('counts_con_cost').notNull().default(false),
+  isMaterials: boolean('is_materials').notNull().default(false),
+  // Fuel counts toward con cost only while vehicle.method = 'actual' (R6).
+  isFuel: boolean('is_fuel').notNull().default(false),
+  sort: integer('sort').notNull().default(0),
+  active: boolean('active').notNull().default(true)
+})
+
+export type ExpenseCategory = typeof expenseCategories.$inferSelect
+
+export const expenses = pgTable(
+  'expenses',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    spentOn: date('spent_on', { mode: 'string' }).notNull(),
+    amountCents: integer('amount_cents').notNull(),
+    vendor: text('vendor').notNull(),
+    categoryId: uuid('category_id')
+      .notNull()
+      .references(() => expenseCategories.id, { onDelete: 'restrict' }),
+    conId: uuid('con_id').references(() => cons.id, { onDelete: 'set null' }),
+    accountId: uuid('account_id').references(() => expenseAccounts.id, { onDelete: 'set null' }),
+    // Set when created from a statement row; several expenses = a split.
+    transactionId: uuid('transaction_id').references(() => bankTransactions.id, {
+      onDelete: 'set null'
+    }),
+    note: text('note'),
+    createdBy: text('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => ({
+    amountPositive: check('expenses_amount_positive', sql`${table.amountCents} > 0`),
+    spentIdx: index('expenses_spent_on_idx').on(table.spentOn),
+    conIdx: index('expenses_con_idx').on(table.conId),
+    txnIdx: index('expenses_transaction_idx').on(table.transactionId)
+  })
+)
+
+export type Expense = typeof expenses.$inferSelect
+export type NewExpense = typeof expenses.$inferInsert
+
+// Private receipts live in Postgres, NOT the public uploads volume (spec §3.3).
+export const expenseReceipts = pgTable(
+  'expense_receipts',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    expenseId: uuid('expense_id')
+      .notNull()
+      .references(() => expenses.id, { onDelete: 'cascade' }),
+    mime: text('mime').notNull(),
+    bytes: bytea('bytes').notNull(),
+    size: integer('size').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => ({
+    expenseIdx: index('expense_receipts_expense_idx').on(table.expenseId)
+  })
+)
+
+export const vendorRules = pgTable(
+  'vendor_rules',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    matchText: text('match_text').notNull(),
+    categoryId: uuid('category_id').references(() => expenseCategories.id, {
+      onDelete: 'cascade'
+    }),
+    action: text('action', { enum: ['categorize', 'ignore'] }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => ({
+    actionValid: check(
+      'vendor_rules_action_valid',
+      sql`${table.action} IN ('categorize', 'ignore')`
+    ),
+    categorizeNeedsCategory: check(
+      'vendor_rules_category_required',
+      sql`${table.action} = 'ignore' OR ${table.categoryId} IS NOT NULL`
+    )
+  })
+)
+
+export type VendorRule = typeof vendorRules.$inferSelect
+
+export const mileageTrips = pgTable(
+  'mileage_trips',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    tripOn: date('trip_on', { mode: 'string' }).notNull(),
+    fromPlace: text('from_place').notNull(),
+    toPlace: text('to_place').notNull(),
+    purpose: text('purpose').notNull(),
+    // Total business miles for the trip (round trip already doubled).
+    miles: numeric('miles', { precision: 7, scale: 1 }).notNull(),
+    odometerStart: numeric('odometer_start', { precision: 9, scale: 1 }),
+    odometerEnd: numeric('odometer_end', { precision: 9, scale: 1 }),
+    roundTrip: boolean('round_trip').notNull().default(false),
+    vehicle: text('vehicle'),
+    conId: uuid('con_id').references(() => cons.id, { onDelete: 'set null' }),
+    createdBy: text('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => ({
+    milesPositive: check('mileage_trips_miles_positive', sql`${table.miles} > 0`),
+    tripIdx: index('mileage_trips_trip_on_idx').on(table.tripOn),
+    conIdx: index('mileage_trips_con_idx').on(table.conId)
+  })
+)
+
+export type MileageTrip = typeof mileageTrips.$inferSelect
+
+// IRS standard mileage rate, entered each January. Never hardcoded.
+export const mileageRates = pgTable(
+  'mileage_rates',
+  {
+    year: integer('year').primaryKey(),
+    centsPerMile: numeric('cents_per_mile', { precision: 6, scale: 2 }).notNull()
+  },
+  (table) => ({
+    rateValid: check('mileage_rates_positive', sql`${table.centsPerMile} > 0`)
+  })
+)
+
+export type MileageRate = typeof mileageRates.$inferSelect
