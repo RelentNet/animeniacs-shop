@@ -1,4 +1,4 @@
-import { normalizeDescription } from './fingerprint'
+import { normalizeDescription } from './normalize'
 
 /** PURE vendor-rule matching for the import preview (spec §3.2). */
 

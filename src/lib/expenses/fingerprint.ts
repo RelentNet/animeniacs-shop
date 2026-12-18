@@ -1,13 +1,8 @@
 import { createHash } from 'node:crypto'
+import { normalizeDescription } from './normalize'
 import type { ParsedTxn } from './types'
 
-/** Uppercase, non-alphanumerics → single spaces. Stable across re-downloads. */
-export function normalizeDescription(description: string): string {
-  return description
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, ' ')
-    .trim()
-}
+export { normalizeDescription }
 
 /**
  * Dedupe key per row, aligned to the input order. The OFX FITID when present
