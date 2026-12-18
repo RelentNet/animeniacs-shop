@@ -72,7 +72,12 @@ export function ImportWizard({
   cons: Option[]
 }) {
   const router = useRouter()
-  const [accountId, setAccountId] = useState(accounts[0]?.id ?? '')
+  const [pickedAccountId, setAccountId] = useState(accounts[0]?.id ?? '')
+  // The account list can change under us (first account added on this page,
+  // or the picked one deactivated): fall back to the first one listed.
+  const accountId = accounts.some((a) => a.id === pickedAccountId)
+    ? pickedAccountId
+    : (accounts[0]?.id ?? '')
   const [file, setFile] = useState<File | null>(null)
   const [step, setStep] = useState<Step>({ name: 'choose' })
   const [rows, setRows] = useState<RowDraft[]>([])

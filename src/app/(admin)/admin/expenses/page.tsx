@@ -82,8 +82,10 @@ export default async function ExpensesPage({ searchParams }: { searchParams: SP 
         </div>
         {unreviewedCount > 0 && (
           <p className="alert alert-warn mt-4">
-            {unreviewedCount} imported statement row{unreviewedCount === 1 ? '' : 's'} still need a
-            decision — see “Waiting for a decision” below.
+            {unreviewedCount === 1
+              ? '1 imported statement row still needs a decision'
+              : `${unreviewedCount} imported statement rows still need a decision`}{' '}
+            — see “Waiting for a decision” below.
           </p>
         )}
       </div>
